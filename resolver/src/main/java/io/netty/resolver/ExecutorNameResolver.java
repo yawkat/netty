@@ -15,6 +15,7 @@
  */
 package io.netty.resolver;
 
+import io.netty.util.NetUtil;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Promise;
 import io.netty.util.internal.SocketUtils;
@@ -33,21 +34,24 @@ import static io.netty.util.internal.ObjectUtil.checkNotNull;
 /**
  * A {@link InetNameResolver} that resolves using JDK's built-in domain name lookup mechanism, like
  * {@link DefaultNameResolver}, but runs the blocking lookups on a separate {@link Executor} instead of the
- * {@link EventExecutor}.
+ * {@link EventExecutor}. IP addresses and empty host names need no lookup, so they don't use the {@link Executor}.
  * <p>
  * This resolver does not limit the number of concurrent or waiting lookups, the given {@link Executor} has to do that
- * if necessary. It must run each lookup on another thread, or reject it by throwing an exception, which fails the
- * resolution. So don't use it with a {@code CallerRunsPolicy}, which blocks the calling thread, or
- * with a policy that silently discards lookups, as these resolutions only complete on {@link #close()}. Note that a
- * lookup may pin the carrier thread if it is run by a virtual thread.
+ * if necessary. It must run each lookup on another thread without blocking the caller, or reject it by throwing an
+ * exception, which fails the resolution. So don't use it with a {@code CallerRunsPolicy}, which blocks the calling
+ * thread, or with a policy that silently discards lookups, as these resolutions only complete on {@link #close()}.
+ * {@link java.util.concurrent.ExecutorService#shutdownNow()} discards the waiting lookups, too. Note that a lookup may
+ * pin the carrier thread if it is run by a virtual thread.
  * <p>
  * {@link #close() Close} this resolver before the {@link EventExecutor} is shut down. Otherwise the listeners of
- * pending resolutions can't be notified anymore.
+ * pending resolutions can't be notified anymore. They can also be lost if the {@link EventExecutor} rejects tasks
+ * because its queue is full. The queue is unbounded by default.
  */
 public class ExecutorNameResolver extends InetNameResolver {
 
     private final Executor lookupExecutor;
-    private final Set<Promise<?>> pending = ConcurrentHashMap.newKeySet();
+    // Package-private for testing.
+    final Set<Promise<?>> pending = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     /**
@@ -63,15 +67,19 @@ public class ExecutorNameResolver extends InetNameResolver {
 
     @Override
     protected void doResolve(final String inetHost, Promise<InetAddress> promise) throws Exception {
-        lookup(promise, () -> SocketUtils.addressByName(inetHost));
+        lookup(inetHost, promise, () -> SocketUtils.addressByName(inetHost));
     }
 
     @Override
     protected void doResolveAll(final String inetHost, Promise<List<InetAddress>> promise) throws Exception {
-        lookup(promise, () -> Arrays.asList(SocketUtils.allAddressesByName(inetHost)));
+        lookup(inetHost, promise, () -> Arrays.asList(SocketUtils.allAddressesByName(inetHost)));
     }
 
-    private <T> void lookup(Promise<T> promise, Callable<T> lookup) {
+    private <T> void lookup(String inetHost, Promise<T> promise, Callable<T> lookup) {
+        if (!closed && !needsLookup(inetHost)) {
+            completion(promise, lookup).run();
+            return;
+        }
         pending.add(promise);
         promise.addListener(future -> pending.remove(promise));
         if (closed) {
@@ -88,6 +96,12 @@ public class ExecutorNameResolver extends InetNameResolver {
                     return;
                 }
                 Runnable completion = completion(promise, lookup);
+                if (promise.isDone()) {
+                    // Cancelled or closed during the lookup. Don't submit a task, it could delay the shutdown of the
+                    // executor.
+                    pending.remove(promise);
+                    return;
+                }
                 complete(() -> {
                     completion.run();
                     // Don't only depend on the listener, the executor of the promise may be shut down.
@@ -99,6 +113,12 @@ public class ExecutorNameResolver extends InetNameResolver {
             promise.tryFailure(cause);
             pending.remove(promise);
         }
+    }
+
+    private static boolean needsLookup(String inetHost) {
+        // The JDK resolves an empty host to the loopback address.
+        return inetHost != null && !inetHost.isEmpty() &&
+                !NetUtil.isValidIpV4Address(inetHost) && !NetUtil.isValidIpV6Address(inetHost);
     }
 
     private static <T> Runnable completion(Promise<T> promise, Callable<T> lookup) {

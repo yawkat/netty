@@ -18,6 +18,7 @@ package io.netty.resolver;
 import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class ExecutorNameResolverTest {
 
     private final BlockingQueue<Runnable> lookups = new LinkedBlockingQueue<>();
-    private EventExecutor executor;
+    private DefaultEventExecutor executor;
 
     @BeforeEach
     public void setUp() {
@@ -74,6 +75,20 @@ public class ExecutorNameResolverTest {
 
         lookups.take().run();
         assertThat(future.get()).isEqualTo(Arrays.asList(InetAddress.getAllByName("localhost")));
+    }
+
+    @Test
+    public void addressesNeedNoLookup() throws Exception {
+        ExecutorNameResolver resolver = new ExecutorNameResolver(executor, command -> {
+            throw new RejectedExecutionException();
+        });
+        for (String host : new String[] { "127.0.0.1", "::1", "[::1]", "", null }) {
+            assertThat(resolver.resolve(host).get()).isEqualTo(InetAddress.getByName(host));
+            assertThat(resolver.resolveAll(host).get()).isEqualTo(Arrays.asList(InetAddress.getAllByName(host)));
+        }
+
+        resolver.close();
+        assertThat(resolver.resolve("127.0.0.1").await().cause()).isInstanceOf(UnknownHostException.class);
     }
 
     @Test
@@ -122,6 +137,47 @@ public class ExecutorNameResolverTest {
     }
 
     @Test
+    public void lateLookupSubmitsNothing() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch gate = new CountDownLatch(1);
+        try {
+            executor.submit(() -> {
+                started.countDown();
+                gate.await();
+                return null;
+            });
+            started.await();
+            ExecutorNameResolver resolver = new ExecutorNameResolver(executor, lookups::add);
+            resolver.resolve("localhost").cancel(false);
+            resolver.resolve("localhost");
+            resolver.close();
+
+            // The executor is blocked, so a task that is submitted by a lookup would stay in the queue.
+            int pendingTasks = executor.pendingTasks();
+            assertThat(lookups).hasSize(2);
+            lookups.take().run();
+            lookups.take().run();
+            assertThat(executor.pendingTasks()).isEqualTo(pendingTasks);
+        } finally {
+            gate.countDown();
+        }
+    }
+
+    @Test
+    public void completedResolvesAreRemoved() throws Exception {
+        ExecutorNameResolver resolver = new ExecutorNameResolver(executor, lookups::add);
+        Future<InetAddress> resolved = resolver.resolve("localhost");
+        lookups.take().run();
+        resolved.await();
+        // The lookup of this one never runs.
+        resolver.resolve("localhost").cancel(false);
+
+        // Wait for the listeners.
+        executor.submit(() -> { }).await();
+        assertThat(resolver.pending).isEmpty();
+    }
+
+    @Test
     public void closeFailsResolveWithUndeliveredResult() throws Exception {
         CountDownLatch gate = new CountDownLatch(1);
         try {
@@ -161,9 +217,12 @@ public class ExecutorNameResolverTest {
     @Test
     public void groupRejectsExecutorThatCannotBeTerminated() {
         try (ExecutorAddressResolverGroup group = new ExecutorAddressResolverGroup(lookups::add)) {
-            assertThatThrownBy(() -> group.getResolver(ImmediateEventExecutor.INSTANCE))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasCauseInstanceOf(IllegalArgumentException.class);
+            EventExecutor[] executors = { ImmediateEventExecutor.INSTANCE, GlobalEventExecutor.INSTANCE };
+            for (EventExecutor unsupported : executors) {
+                assertThatThrownBy(() -> group.getResolver(unsupported))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasCauseInstanceOf(IllegalArgumentException.class);
+            }
         }
     }
 

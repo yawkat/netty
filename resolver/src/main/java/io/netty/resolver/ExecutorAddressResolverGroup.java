@@ -24,13 +24,16 @@ import static io.netty.util.internal.ObjectUtil.checkNotNull;
 
 /**
  * A {@link AddressResolverGroup} of {@link ExecutorNameResolver}s, which run the blocking lookups of the JDK on a
- * separate {@link Executor}. {@link #close() Close} this group before the event loop is shut down, so that connection
- * attempts that wait for a lookup fail. A closed group can't be used anymore.
+ * separate {@link Executor}.
+ * <p>
+ * {@link #close() Close} this group before the event loop is shut down, so that connection attempts that wait for a
+ * lookup fail. Otherwise they may never complete. A closed group can't be used anymore, so event loops that are shut
+ * down at different times need separate groups. These can share the {@link Executor}.
  * <p>
  * {@link EventExecutor}s that can't be terminated, like the {@link io.netty.util.concurrent.GlobalEventExecutor}, are
  * not supported.
  */
-public class ExecutorAddressResolverGroup extends AddressResolverGroup<InetSocketAddress> {
+public final class ExecutorAddressResolverGroup extends AddressResolverGroup<InetSocketAddress> {
 
     private final Executor lookupExecutor;
     private volatile boolean closed;
