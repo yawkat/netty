@@ -34,14 +34,15 @@ import static io.netty.util.internal.ObjectUtil.checkNotNull;
 /**
  * A {@link InetNameResolver} that resolves using JDK's built-in domain name lookup mechanism, like
  * {@link DefaultNameResolver}, but runs the blocking lookups on a separate {@link Executor} instead of the
- * {@link EventExecutor}. IP addresses and empty host names need no lookup, so they don't use the {@link Executor}.
+ * {@link EventExecutor}. Empty host names and IP addresses in the usual notation need no lookup, so they don't use the
+ * {@link Executor}. IPv6 addresses with a scope do, because the JDK may have to search the network interfaces.
  * <p>
  * This resolver does not limit the number of concurrent or waiting lookups, the given {@link Executor} has to do that
  * if necessary. It must run each lookup on another thread without blocking the caller, or reject it by throwing an
  * exception, which fails the resolution. So don't use it with a {@code CallerRunsPolicy}, which blocks the calling
  * thread, or with a policy that silently discards lookups, as these resolutions only complete on {@link #close()}.
- * {@link java.util.concurrent.ExecutorService#shutdownNow()} discards the waiting lookups, too. Note that a lookup may
- * pin the carrier thread if it is run by a virtual thread.
+ * {@link java.util.concurrent.ExecutorService#shutdownNow()} usually discards the waiting lookups, too. Note that a
+ * lookup may pin the carrier thread if it is run by a virtual thread.
  * <p>
  * {@link #close() Close} this resolver before the {@link EventExecutor} is shut down. Otherwise the listeners of
  * pending resolutions can't be notified anymore. They can also be lost if the {@link EventExecutor} rejects tasks
@@ -75,19 +76,21 @@ public class ExecutorNameResolver extends InetNameResolver {
         lookup(inetHost, promise, () -> Arrays.asList(SocketUtils.allAddressesByName(inetHost)));
     }
 
-    private <T> void lookup(String inetHost, Promise<T> promise, Callable<T> lookup) {
-        if (!closed && !needsLookup(inetHost)) {
-            completion(promise, lookup).run();
-            return;
-        }
+    // Package-private for testing.
+    <T> void lookup(String inetHost, Promise<T> promise, Callable<T> lookup) {
         pending.add(promise);
-        promise.addListener(future -> pending.remove(promise));
         if (closed) {
             // Checked after the add, so that a concurrent close() can't miss the promise.
             pending.remove(promise);
             failClosed(promise);
             return;
         }
+        if (!needsLookup(inetHost)) {
+            completion(promise, lookup).run();
+            pending.remove(promise);
+            return;
+        }
+        promise.addListener(future -> pending.remove(promise));
         try {
             lookupExecutor.execute(() -> {
                 if (promise.isDone()) {
@@ -117,8 +120,8 @@ public class ExecutorNameResolver extends InetNameResolver {
 
     private static boolean needsLookup(String inetHost) {
         // The JDK resolves an empty host to the loopback address.
-        return inetHost != null && !inetHost.isEmpty() &&
-                !NetUtil.isValidIpV4Address(inetHost) && !NetUtil.isValidIpV6Address(inetHost);
+        return inetHost != null && !inetHost.isEmpty() && !NetUtil.isValidIpV4Address(inetHost) &&
+                (!NetUtil.isValidIpV6Address(inetHost) || inetHost.indexOf('%') != -1);
     }
 
     private static <T> Runnable completion(Promise<T> promise, Callable<T> lookup) {

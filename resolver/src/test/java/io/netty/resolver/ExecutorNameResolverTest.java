@@ -20,6 +20,7 @@ import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.netty.util.concurrent.Promise;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -87,8 +88,18 @@ public class ExecutorNameResolverTest {
             assertThat(resolver.resolveAll(host).get()).isEqualTo(Arrays.asList(InetAddress.getAllByName(host)));
         }
 
+        assertThat(resolver.pending).isEmpty();
+
         resolver.close();
         assertThat(resolver.resolve("127.0.0.1").await().cause()).isInstanceOf(UnknownHostException.class);
+    }
+
+    @Test
+    public void scopedAddressesRunLookupOnExecutor() {
+        ExecutorNameResolver resolver = new ExecutorNameResolver(executor, lookups::add);
+        resolver.resolve("fe80::1%eth0");
+        resolver.resolve("[fe80::1%eth0]");
+        assertThat(lookups).hasSize(2);
     }
 
     @Test
@@ -149,15 +160,22 @@ public class ExecutorNameResolverTest {
             started.await();
             ExecutorNameResolver resolver = new ExecutorNameResolver(executor, lookups::add);
             resolver.resolve("localhost").cancel(false);
-            resolver.resolve("localhost");
-            resolver.close();
+            // This one is cancelled while its lookup runs.
+            Promise<InetAddress> promise = executor.newPromise();
+            resolver.lookup("localhost", promise, () -> {
+                promise.cancel(false);
+                return InetAddress.getLoopbackAddress();
+            });
 
-            // The executor is blocked, so a task that is submitted by a lookup would stay in the queue.
+            // The executor is blocked, so each task that is submitted to it stays in the queue.
             int pendingTasks = executor.pendingTasks();
             assertThat(lookups).hasSize(2);
             lookups.take().run();
-            lookups.take().run();
             assertThat(executor.pendingTasks()).isEqualTo(pendingTasks);
+            lookups.take().run();
+            // Only the notification of the listener.
+            assertThat(executor.pendingTasks()).isEqualTo(pendingTasks + 1);
+            assertThat(resolver.pending).isEmpty();
         } finally {
             gate.countDown();
         }
