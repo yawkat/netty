@@ -17,7 +17,6 @@ package io.netty.resolver.dns;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.AddressedEnvelope;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
@@ -28,7 +27,6 @@ import io.netty.handler.codec.dns.DefaultDnsQuestion;
 import io.netty.handler.codec.dns.DefaultDnsRawRecord;
 import io.netty.handler.codec.dns.DnsRecord;
 import io.netty.handler.codec.dns.DnsRecordType;
-import io.netty.handler.codec.dns.DnsResponse;
 import io.netty.resolver.AddressResolver;
 import io.netty.resolver.ResolvedAddressTypes;
 import io.netty.util.NetUtil;
@@ -51,6 +49,7 @@ import java.net.SocketAddress;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -270,7 +269,8 @@ public class DnsNameResolverCloseTest {
     }
 
     @Test
-    public void closeCompletesPendingTcpFallback() throws Exception {
+    public void closeFailsPendingTcpFallback() throws Exception {
+        List<Socket> sockets = new ArrayList<>();
         try (ServerSocket tcpServer = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             tcpServer.setSoTimeout(SOCKET_TIMEOUT_MILLIS);
             DnsNameResolver resolver = newResolver(DnsNameResolverChannelStrategy.ChannelPerResolver)
@@ -280,28 +280,38 @@ public class DnsNameResolverCloseTest {
                                 throws Exception {
                             return super.doConnect(tcpServer.getLocalSocketAddress(), localAddress);
                         }
+
+                        @Override
+                        public InetSocketAddress remoteAddress() {
+                            // Like with a real name server, the address is the same as for UDP.
+                            return nameServerAddress();
+                        }
                     })
                     .build();
-            Future<AddressedEnvelope<DnsResponse, InetSocketAddress>> query = resolver.query(
-                    nameServerAddress(), new DefaultDnsQuestion("netty.io.", DnsRecordType.A));
-            answerTruncated(awaitQuery());
-
-            try (Socket socket = tcpServer.accept()) {
+            // The random IDs decide if the UDP or the TCP query fails first, so use enough queries to get both.
+            List<Future<?>> queries = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                queries.add(resolver.query(
+                        nameServerAddress(), new DefaultDnsQuestion(i + ".netty.io.", DnsRecordType.A)));
+                answerTruncated(awaitQuery());
+                Socket socket = tcpServer.accept();
+                sockets.add(socket);
                 socket.setSoTimeout(SOCKET_TIMEOUT_MILLIS);
                 DataInputStream in = new DataInputStream(socket.getInputStream());
                 in.readFully(new byte[in.readUnsignedShort()]);
+            }
 
-                resolver.close();
+            resolver.close();
 
-                // This may use the truncated response, like for any other failure of the TCP query.
-                if (query.await().isSuccess()) {
-                    AddressedEnvelope<DnsResponse, InetSocketAddress> response = query.getNow();
-                    assertThat(response.content().isTruncated()).isTrue();
-                    response.release();
-                } else {
-                    assertThat(query.cause()).hasRootCauseInstanceOf(ClosedChannelException.class);
-                }
-                assertThat(in.read()).isEqualTo(-1);
+            for (Future<?> query : queries) {
+                assertThat(query.await().cause()).hasRootCauseInstanceOf(ClosedChannelException.class);
+            }
+            for (Socket socket : sockets) {
+                assertThat(socket.getInputStream().read()).isEqualTo(-1);
+            }
+        } finally {
+            for (Socket socket : sockets) {
+                socket.close();
             }
         }
     }
@@ -325,28 +335,26 @@ public class DnsNameResolverCloseTest {
 
         resolver.close();
 
-        assertThat(resolve.await().cause()).isInstanceOf(UnknownHostException.class);
+        assertFailedByClose(resolve);
         assertThat(cachedFailures).isEmpty();
     }
 
     @Test
     public void closeWhileResolvingNameServerDoesNotTryOtherSearchDomain() throws Exception {
         DnsCache cache = new DefaultDnsCache();
+        cache.cache("db.second.test", new DnsRecord[0], NetUtil.LOCALHOST4, 60, loop);
         DnsNameResolver resolver = newResolver(DnsNameResolverChannelStrategy.ChannelPerResolver)
                 .searchDomains(Arrays.asList("first.test", "second.test"))
                 .ndots(1)
                 .resolveCache(cache)
                 .build();
         Future<InetAddress> resolve = resolver.resolve("db");
-        DatagramPacket query = awaitQuery();
-        // Only cache this now, as otherwise the resolution would use it right away.
-        cache.cache("db.second.test", new DnsRecord[0], InetAddress.getLoopbackAddress(), 60, loop);
-        answerWithReferral(query);
+        answerWithReferral(awaitQuery());
         awaitQuery();
 
         resolver.close();
 
-        assertThat(resolve.await().cause()).isInstanceOf(UnknownHostException.class);
+        assertFailedByClose(resolve);
     }
 
     @Test

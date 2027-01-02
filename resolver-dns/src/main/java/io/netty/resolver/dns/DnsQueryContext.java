@@ -574,7 +574,11 @@ abstract class DnsQueryContext {
 
     @SuppressWarnings("unchecked")
     private void finishOriginal(Object originalResult, Future<?> future) {
-        if (originalResult instanceof Throwable) {
+        if (queryContextManager.isClosed()) {
+            // The close may fail the TCP query before the original one. Don't use the truncated response in this case.
+            ReferenceCountUtil.release(originalResult);
+            finishFailure("failed as the resolver was closed", new ClosedChannelException(), false);
+        } else if (originalResult instanceof Throwable) {
             Throwable error = (Throwable) originalResult;
             ThrowableUtil.addSuppressed(error, future.cause());
             promise.tryFailure(error);

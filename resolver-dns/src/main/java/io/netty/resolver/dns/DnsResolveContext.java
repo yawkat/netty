@@ -571,9 +571,13 @@ abstract class DnsResolveContext<T> {
                 query(addressStream, zone, nameServerAddrStreamIndex, question,
                       queryLifecycleObserver, true, promise, cause);
             } else {
+                // If the resolver was closed, keep the cause, so that this is not mistaken for a name without records.
+                final Throwable nextCause =
+                        parent.isClosed() && DnsNameResolver.isTransportOrTimeoutError(future.cause()) ?
+                                future.cause().getCause() : cause;
                 // Ignore the server and try the next one...
                 query(nameServerAddrStream, zone, nameServerAddrStreamIndex + 1,
-                      question, queryLifecycleObserver, true, promise, cause);
+                      question, queryLifecycleObserver, true, promise, nextCause);
             }
         });
         DnsCache resolveCache = resolveCache();
