@@ -33,12 +33,13 @@ final class InflightNameResolver<T> implements NameResolver<T> {
 
     private final EventExecutor executor;
     private final NameResolver<T> delegate;
-    private final ConcurrentMap<String, Promise<T>> resolvesInProgress;
-    private final ConcurrentMap<String, Promise<List<T>>> resolveAllsInProgress;
+    private final ConcurrentMap<String, Lookup<T>> resolvesInProgress;
+    private final ConcurrentMap<String, Lookup<List<T>>> resolveAllsInProgress;
+    private volatile boolean closed;
 
     InflightNameResolver(EventExecutor executor, NameResolver<T> delegate,
-                         ConcurrentMap<String, Promise<T>> resolvesInProgress,
-                         ConcurrentMap<String, Promise<List<T>>> resolveAllsInProgress) {
+                         ConcurrentMap<String, Lookup<T>> resolvesInProgress,
+                         ConcurrentMap<String, Lookup<List<T>>> resolveAllsInProgress) {
 
         this.executor = checkNotNull(executor, "executor");
         this.delegate = checkNotNull(delegate, "delegate");
@@ -58,6 +59,8 @@ final class InflightNameResolver<T> implements NameResolver<T> {
 
     @Override
     public void close() {
+        // Set this first, so that it is visible once the delegate fails its lookups.
+        closed = true;
         delegate.close();
     }
 
@@ -72,38 +75,67 @@ final class InflightNameResolver<T> implements NameResolver<T> {
     }
 
     private <U> Promise<U> resolve(
-            final ConcurrentMap<String, Promise<U>> resolveMap,
+            final ConcurrentMap<String, Lookup<U>> resolveMap,
             final String inetHost, final Promise<U> promise, boolean resolveAll) {
 
-        final Promise<U> earlyPromise = resolveMap.putIfAbsent(inetHost, promise);
-        if (earlyPromise != null) {
+        if (closed) {
+            // Don't share this lookup, as it probably fails.
+            startLookup(inetHost, promise, resolveAll);
+            return promise;
+        }
+        final Lookup<U> lookup = new Lookup<>(this, promise);
+        final Lookup<U> earlyLookup = resolveMap.putIfAbsent(inetHost, lookup);
+        if (earlyLookup != null) {
             // Name resolution for the specified inetHost is in progress already.
-            if (earlyPromise.isDone()) {
-                transferResult(earlyPromise, promise);
+            if (earlyLookup.promise.isDone()) {
+                finishJoined(resolveMap, inetHost, earlyLookup, promise, resolveAll);
             } else {
-                earlyPromise.addListener((FutureListener<U>) f -> transferResult(f, promise));
+                earlyLookup.promise.addListener(
+                        f -> finishJoined(resolveMap, inetHost, earlyLookup, promise, resolveAll));
             }
         } else {
             try {
-                if (resolveAll) {
-                    @SuppressWarnings("unchecked")
-                    final Promise<List<T>> castPromise = (Promise<List<T>>) promise; // U is List<T>
-                    delegate.resolveAll(inetHost, castPromise);
-                } else {
-                    @SuppressWarnings("unchecked")
-                    final Promise<T> castPromise = (Promise<T>) promise; // U is T
-                    delegate.resolve(inetHost, castPromise);
-                }
+                startLookup(inetHost, promise, resolveAll);
             } finally {
                 if (promise.isDone()) {
-                    resolveMap.remove(inetHost);
+                    resolveMap.remove(inetHost, lookup);
                 } else {
-                    promise.addListener((FutureListener<U>) f -> resolveMap.remove(inetHost));
+                    promise.addListener((FutureListener<U>) f -> resolveMap.remove(inetHost, lookup));
                 }
             }
         }
 
         return promise;
+    }
+
+    private <U> void startLookup(String inetHost, Promise<U> promise, boolean resolveAll) {
+        if (resolveAll) {
+            @SuppressWarnings("unchecked")
+            final Promise<List<T>> castPromise = (Promise<List<T>>) promise; // U is List<T>
+            delegate.resolveAll(inetHost, castPromise);
+        } else {
+            @SuppressWarnings("unchecked")
+            final Promise<T> castPromise = (Promise<T>) promise; // U is T
+            delegate.resolve(inetHost, castPromise);
+        }
+    }
+
+    private <U> void finishJoined(
+            ConcurrentMap<String, Lookup<U>> resolveMap, String inetHost, Lookup<U> joined,
+            Promise<U> promise, boolean resolveAll) {
+        if (!joined.promise.isSuccess() && joined.owner.closed && !closed && !promise.isDone()) {
+            // The lookup probably only failed because the resolver that started it was closed. This resolver is still
+            // open, so try again. A closed resolver doesn't share new lookups, so this can't go on forever.
+            resolveMap.remove(inetHost, joined);
+            try {
+                resolve(resolveMap, inetHost, promise, resolveAll);
+            } catch (Throwable cause) {
+                // The caller already has the promise, so it can't get the exception in another way.
+                promise.tryFailure(cause);
+            }
+        } else {
+            transferResult(joined.promise, promise);
+        }
     }
 
     private static <T> void transferResult(Future<T> src, Promise<T> dst) {
@@ -117,5 +149,18 @@ final class InflightNameResolver<T> implements NameResolver<T> {
     @Override
     public String toString() {
         return StringUtil.simpleClassName(this) + '(' + delegate + ')';
+    }
+
+    /**
+     * A lookup in progress. Resolvers that share the same maps can join it.
+     */
+    static final class Lookup<T> {
+        private final InflightNameResolver<?> owner;
+        private final Promise<T> promise;
+
+        Lookup(InflightNameResolver<?> owner, Promise<T> promise) {
+            this.owner = owner;
+            this.promise = promise;
+        }
     }
 }

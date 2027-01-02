@@ -29,7 +29,9 @@ import io.netty.handler.codec.dns.DefaultDnsRawRecord;
 import io.netty.handler.codec.dns.DnsRecord;
 import io.netty.handler.codec.dns.DnsRecordType;
 import io.netty.handler.codec.dns.DnsResponse;
+import io.netty.resolver.AddressResolver;
 import io.netty.resolver.ResolvedAddressTypes;
+import io.netty.util.NetUtil;
 import io.netty.util.concurrent.Future;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -135,6 +137,20 @@ public class DnsNameResolverCloseTest {
         referral.putShort((short) name.length);
         referral.put(name);
         nameServer.send(new DatagramPacket(referral.array(), referral.position(), query.getSocketAddress()));
+    }
+
+    private void answerWithAddress(DatagramPacket query, InetAddress address) throws Exception {
+        ByteBuffer response = ByteBuffer.allocate(512);
+        response.put(query.getData(), 0, query.getLength());
+        response.put(2, (byte) 0x80); // QR
+        response.putShort(6, (short) 1); // ANCOUNT
+        response.putShort((short) 0xc00c); // The name of the question.
+        response.putShort((short) DnsRecordType.A.intValue());
+        response.putShort((short) DnsRecord.CLASS_IN);
+        response.putInt(60);
+        response.putShort((short) address.getAddress().length);
+        response.put(address.getAddress());
+        nameServer.send(new DatagramPacket(response.array(), response.position(), query.getSocketAddress()));
     }
 
     private static void assertFailedByClose(Future<?> future) throws Exception {
@@ -363,5 +379,29 @@ public class DnsNameResolverCloseTest {
 
         assertFailedByClose(resolve);
         assertThat(usedNameServers).hasValue(1);
+    }
+
+    @Test
+    public void closeDoesNotFailLookupOfOtherGroupMember() throws Exception {
+        EventLoopGroup channelGroup = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        try (DnsAddressResolverGroup resolverGroup = new DnsAddressResolverGroup(
+                newResolver(DnsNameResolverChannelStrategy.ChannelPerResolution))) {
+            InetSocketAddress unresolved = InetSocketAddress.createUnresolved("netty.io", 80);
+            AddressResolver<InetSocketAddress> first = resolverGroup.getResolver(channelGroup.next());
+            AddressResolver<InetSocketAddress> second = resolverGroup.getResolver(channelGroup.next());
+            assertThat(second).isNotSameAs(first);
+            Future<InetSocketAddress> firstResolve = first.resolve(unresolved);
+            awaitQuery();
+            // This joins the lookup of the first resolver.
+            Future<InetSocketAddress> secondResolve = second.resolve(unresolved);
+
+            first.close();
+
+            assertFailedByClose(firstResolve);
+            answerWithAddress(awaitQuery(), NetUtil.LOCALHOST4);
+            assertThat(secondResolve.sync().getNow()).isEqualTo(new InetSocketAddress(NetUtil.LOCALHOST4, 80));
+        } finally {
+            channelGroup.shutdownGracefully(0, 0, TimeUnit.MILLISECONDS);
+        }
     }
 }
